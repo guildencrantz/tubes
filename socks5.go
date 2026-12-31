@@ -1,18 +1,19 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/armon/go-socks5"
 	"github.com/getlantern/systray"
 	"github.com/guildencrantz/tubes/internal/oslog"
-
-	"context"
 	"golang.org/x/net/proxy"
 )
 
@@ -30,6 +31,7 @@ type SOCKS5 struct {
 	Disabled  bool
 	SSH       *SSH
 	HTTP      string // Act as HTTP proxy, listinening on this address, routing traffic over the SOCKS5 connection. (if this string is just a port, 127.0.0.1 will be used as the address).
+	mu        sync.Mutex
 	httProxy  *httProxy
 	local     net.Listener
 	server    *socks5.Server
@@ -59,25 +61,31 @@ func (s *SOCKS5) Finalize() {
 func (s *SOCKS5) Listen() (err error) { //nolint:staticcheck // blocks forever; only returns on error (intentional)
 	log := componentLogger(oslog.CategorySOCKS5).With("method", "SOCKS5.Listen")
 
+	s.mu.Lock()
 	if s.Disabled {
+		s.mu.Unlock()
 		return TunnelDisabledError{}
 	}
 
-	if s.local == nil {
-		s.local, err = net.Listen("tcp", fmt.Sprintf("%s:%d", s.LocalBind, s.Port))
+	l := s.local
+	if l == nil {
+		l, err = net.Listen("tcp", fmt.Sprintf("%s:%d", s.LocalBind, s.Port))
 		if err != nil {
+			s.mu.Unlock()
 			return err
 		}
+		s.local = l
 	}
 
 	if s.HTTP != "" && s.httProxy == nil {
 		log.Info("Starting HTTP Proxy")
-		dialer, err := proxy.SOCKS5("tcp", s.local.Addr().String(), nil, proxy.Direct)
+		dialer, err := proxy.SOCKS5("tcp", l.Addr().String(), nil, proxy.Direct)
 		if err != nil {
+			s.mu.Unlock()
 			panicLog(log, "Unable to create SOCKS5 dialer", "error", err)
 		}
 
-		s.httProxy = &httProxy{
+		hp := &httProxy{
 			Server: &http.Server{
 				Addr: s.HTTP,
 				// Route net/http server errors through our logger instead of
@@ -86,49 +94,53 @@ func (s *SOCKS5) Listen() (err error) { //nolint:staticcheck // blocks forever; 
 			},
 			dialer: dialer,
 		}
+		s.httProxy = hp
 
 		go func() {
-			if err := s.httProxy.ListenAndServe(); err != nil {
+			if err := hp.ListenAndServe(); err != nil {
 				panicLog(log, "httProxy serve error", "error", err)
 			}
 		}()
 	}
 
-	for {
-		c, err := s.local.Accept()
+	srv := s.server
+	if srv == nil {
+		srv, err = socks5.New(
+			&socks5.Config{
+				Resolver: EmptyResolver{},
+				Dial: func(ctx context.Context, n, a string) (net.Conn, error) {
+					if s.SSH == nil {
+						return nil, errors.New("no ssh target")
+					}
+					return s.SSH.Dial(n, a)
+				},
+			},
+		)
 		if err != nil {
+			s.mu.Unlock()
+			panicLog(log, "Unable to create SOCKS5 server", "error", err)
+		}
+
+		s.server = srv
+	}
+	s.mu.Unlock()
+
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			s.mu.Lock()
+			if s.local == l {
+				s.local = nil
+			}
+			s.mu.Unlock()
 			return err
 		}
 
-		// Now I'm regretting how I'm handling the connections.
-		// TODO: Tighten up connection management (besides all else Tunnel should default to making a direct connection, and using an external entity should be an override).
-		if s.SSH != nil && s.SSH.Client == nil {
-			if err := s.SSH.Connect(); err != nil {
-				return err
-			}
-		}
-
-		if s.server == nil {
-			srv, err := socks5.New(
-				&socks5.Config{
-					Resolver: EmptyResolver{},
-					Dial: func(ctx context.Context, n, a string) (net.Conn, error) {
-						return s.SSH.Client.Dial(n, a)
-					},
-				},
-			)
-			if err != nil {
-				panicLog(log, "Unable to create SOCKS5 server", "error", err)
-			}
-
-			s.server = srv
-		}
-
-		go func() {
-			if err := s.server.ServeConn(c); err != nil {
+		go func(c net.Conn) {
+			if err := srv.ServeConn(c); err != nil {
 				log.Error("Unable to serve connection", "error", err)
 			}
-		}()
+		}(c)
 	}
 }
 
@@ -144,24 +156,28 @@ func (s *SOCKS5) handleClicks() {
 	log := componentLogger(oslog.CategorySOCKS5).With("type", "SOCKS5", "method", "handleClicks")
 
 	for range s.menu.ClickedCh {
+		s.mu.Lock()
 		if s.Disabled {
 			log.Info("Enabling tunnel")
 			s.Disabled = false
+			s.menu.Check()
+			s.mu.Unlock()
 			go func() {
 				if err := s.Listen(); err != nil { //nolint:staticcheck // defensive: Listen never returns nil today
 					log.Error("listen failed", "error", err)
 				}
 			}()
-			s.menu.Check()
 		} else {
 			log.Warn("Disabling tunnel")
 			s.Disabled = true
-			if s.local != nil {
-				s.local.Close() //nolint:errcheck // teardown
-				s.local = nil
-			}
+			l := s.local
+			s.local = nil
 			s.server = nil
 			s.menu.Uncheck()
+			s.mu.Unlock()
+			if l != nil {
+				l.Close() //nolint:errcheck // teardown
+			}
 		}
 	}
 }
@@ -170,12 +186,17 @@ func (s *SOCKS5) Close() {
 	log := s.logger("Close")
 	log.Warn("Closing")
 	defer log.Info("Closed")
-	if s.local != nil {
-		s.local.Close() //nolint:errcheck // teardown
-	}
 
+	s.mu.Lock()
+	l := s.local
+	s.local = nil
 	if s.menu != nil {
 		s.menu.Hide()
+	}
+	s.mu.Unlock()
+
+	if l != nil {
+		l.Close() //nolint:errcheck // teardown
 	}
 }
 

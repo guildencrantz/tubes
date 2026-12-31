@@ -30,6 +30,7 @@ type Tunnel struct {
 	RemotePort *int
 	Disabled   bool
 	SSH        *SSH
+	mu         sync.Mutex
 	local      net.Listener
 	remote     net.Conn
 	menu       *systray.MenuItem
@@ -54,64 +55,90 @@ func (t *Tunnel) Finalize() {
 }
 
 func (t *Tunnel) Listen() (err error) { //nolint:staticcheck // blocks forever; only returns on error (intentional)
+	t.mu.Lock()
 	if t.Disabled {
+		t.mu.Unlock()
 		return TunnelDisabledError{}
 	}
 
 	log := t.logger("Listen")
 	// TODO: Non-tcp
 
-	if t.local == nil {
-		t.local, err = net.Listen("tcp", fmt.Sprintf("%s:%d", t.LocalBind, t.Port))
+	l := t.local
+	if l == nil {
+		l, err = net.Listen("tcp", fmt.Sprintf("%s:%d", t.LocalBind, t.Port))
 		if err != nil {
+			t.mu.Unlock()
 			return err
 		}
+		t.local = l
 		log.Debug("listening")
 	}
+	t.mu.Unlock()
 
 	for {
-		c, err := t.local.Accept()
+		c, err := l.Accept()
 		if err != nil {
 			// Accept fails routinely on teardown (listener closed); the error
 			// is returned for the caller to log at its level.
 			log.Debug("accept failed", "error", err)
+			t.mu.Lock()
+			if t.local == l {
+				t.local = nil
+			}
+			t.mu.Unlock()
 			return err
 		}
 		log.Debug("Connection accepted")
 
-		// Now I'm regretting how I'm handling the connections.
-		// TODO: Tighten up connection management (besides all else Tunnel should default to making a direct connection, and using an external entity should be an override).
-		if t.SSH != nil && t.SSH.Client == nil {
-			if err = t.SSH.Connect(); err != nil {
-				return err
-			}
-		}
-
-		addr := fmt.Sprintf("%s:%d", t.RemoteBind, *t.RemotePort)
-		log.Debug("dialing")
-
-		r, err := t.SSH.Dial("tcp", addr)
-		if err != nil {
-			return err
-		}
-
-		plumb(c, r)
+		// Dial and plumb each connection in its own goroutine so SSH connect or
+		// dial failures close only this connection and leave the tunnel
+		// listening to re-dial SSH on next use.
+		go t.handleConn(c)
 	}
+}
+
+func (t *Tunnel) handleConn(c net.Conn) {
+	log := t.logger("handleConn")
+	if t.SSH == nil {
+		log.Error("dial failed", "error", "no ssh target")
+		c.Close() //nolint:errcheck // best effort
+		return
+	}
+
+	addr := fmt.Sprintf("%s:%d", t.RemoteBind, *t.RemotePort)
+	log.Debug("dialing")
+
+	r, err := t.SSH.Dial("tcp", addr)
+	if err != nil {
+		log.Error("dial failed", "error", err)
+		c.Close() //nolint:errcheck // best effort
+		return
+	}
+
+	plumb(c, r)
 }
 
 func (t *Tunnel) Close() {
 	log := t.logger("Close")
 	log.Warn("Closing")
 	defer log.Info("Closed")
-	if t.local != nil {
-		t.local.Close() //nolint:errcheck // teardown
-	}
-	if t.remote != nil {
-		t.remote.Close() //nolint:errcheck // teardown
-	}
 
+	t.mu.Lock()
+	l := t.local
+	t.local = nil
+	r := t.remote
+	t.remote = nil
 	if t.menu != nil {
 		t.menu.Hide()
+	}
+	t.mu.Unlock()
+
+	if l != nil {
+		l.Close() //nolint:errcheck // teardown
+	}
+	if r != nil {
+		r.Close() //nolint:errcheck // teardown
 	}
 }
 
@@ -127,21 +154,27 @@ func (t *Tunnel) handleClicks() {
 	log := t.logger("handleClicks")
 
 	for range t.menu.ClickedCh {
+		t.mu.Lock()
 		if t.Disabled {
 			log.Info("Enabling tunnel")
 			t.Disabled = false
+			t.menu.Check()
+			t.mu.Unlock()
 			go func() {
 				if err := t.Listen(); err != nil { //nolint:staticcheck // defensive: Listen never returns nil today
 					log.Error("listen failed", "error", err)
 				}
 			}()
-			t.menu.Check()
 		} else {
 			log.Warn("Disabling tunnel")
 			t.Disabled = true
-			t.local.Close() //nolint:errcheck // teardown
+			l := t.local
 			t.local = nil
 			t.menu.Uncheck()
+			t.mu.Unlock()
+			if l != nil {
+				l.Close() //nolint:errcheck // teardown
+			}
 		}
 	}
 }
